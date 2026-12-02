@@ -88,6 +88,58 @@ def pick_spare(conn, media_id: int):
     ).fetchone()
 
 
+def pick_eviction_victim(conn, media_id: int, target_lba: int):
+    """本卡最大逻辑号候选；写目标本身是最大号时，改取次大的其他逻辑号。
+
+    只在本卡映射里挑，且其物理块必须仍在；副卡永远不会成为候选。
+    """
+    return conn.execute(
+        """
+        SELECT m.id AS map_id, m.lba AS lba, m.phys_no AS phys_no,
+               b.id AS block_id, b.kind AS kind
+        FROM map_rows m
+        JOIN blocks b ON b.media_id = m.media_id AND b.phys_no = m.phys_no
+        WHERE m.media_id = ? AND m.lba <> ?
+        ORDER BY m.lba DESC
+        LIMIT 1
+        """,
+        (media_id, target_lba),
+    ).fetchone()
+
+
+def evict_max_lba(conn, media: dict, target_lba: int):
+    """备块为零且耗尽策略为“挤掉最大逻辑号”时，原子地挤掉本卡最大逻辑号，
+    把它占的物理块腾成备用，再把该块作为本笔迁写的备块返回。
+
+    整段与后续写入在同一个事务里：任何一步失败都会由 db() 回滚，
+    不会留下“映射已删、腾挪未成”的半截账。返回 None 表示本次只能拒写。
+    """
+    rules = rules_one(conn)
+    if rules["exhausted"] != "挤掉最大逻辑号":
+        return None
+    victim = pick_eviction_victim(conn, media["id"], target_lba)
+    if victim is None:
+        return None
+    victim_lba = victim["lba"]
+    victim_phys = victim["phys_no"]
+    conn.execute(
+        "UPDATE blocks SET kind='备用', payload='', soft_hits=0 WHERE id=?",
+        (victim["block_id"],),
+    )
+    conn.execute("DELETE FROM map_rows WHERE id=?", (victim["map_id"],))
+    # 核读投影是占用图的旁证：被挤逻辑号已不在映射，清掉它的旧投影，
+    # 避免核读页仍把它画成占用（迁迹与 io_log 仍保留挤号留痕）。
+    conn.execute(
+        "DELETE FROM verify_proj WHERE media_id=? AND ref_id=?",
+        (media["id"], victim_lba),
+    )
+    _trail(
+        conn, media["id"], "挤号", victim_lba, victim_phys, None,
+        f"耗尽挤号·挤掉最大逻{victim_lba}（物{victim_phys}）腾出备块",
+    )
+    return pick_spare(conn, media["id"])
+
+
 def _log(conn, media_id: int, op: str, lba: int, phys_no, payload: str, result: str) -> None:
     conn.execute(
         "INSERT INTO io_log(media_id, op, lba, phys_no, payload, result, at) VALUES (?,?,?,?,?,?,?)",
@@ -185,24 +237,14 @@ def write_lba(conn, lba: int, payload: str, cut: bool) -> dict:
     need_move = cut or block["kind"] == "已坏" or wear_force
     if need_move:
         spare = pick_spare(conn, media["id"])
+        if spare is None and not cut:
+            # 备块为零：只有完整写入入口按块规耗尽策略处理；
+            # 读出与“写到一半”都不得触发挤号。
+            spare = evict_max_lba(conn, media, lba)
         if spare is None:
-            if rules["exhausted"] == "挤掉最大逻辑号" and not cut:
-                victim = conn.execute(
-                    "SELECT * FROM map_rows WHERE media_id=? ORDER BY lba DESC LIMIT 1",
-                    (media["id"],),
-                ).fetchone()
-                if victim and victim["lba"] != lba:
-                    vblock = block_at(conn, media["id"], victim["phys_no"])
-                    conn.execute(
-                        "UPDATE blocks SET kind='备用', payload='', soft_hits=0 WHERE id=?",
-                        (vblock["id"],),
-                    )
-                    conn.execute("DELETE FROM map_rows WHERE id=?", (victim["id"],))
-                    _trail(conn, media["id"], "挤号", victim["lba"], victim["phys_no"], None, "耗尽挤号")
-                    spare = pick_spare(conn, media["id"])
-            if spare is None:
-                _log(conn, media["id"], "写", lba, block["phys_no"], payload, "备块已尽")
-                raise HTTPException(409, "备块已尽，映射未改")
+            # 听拒写：本笔整笔失败。raise 经 db() 回滚本事务，
+            # 映射、备块、盘面、迁迹都保持写前状态，其他逻辑号一行不改。
+            raise HTTPException(409, "备块已尽，映射未改")
         old_phys = block["phys_no"]
         if cut:
             conn.execute("UPDATE blocks SET payload=? WHERE id=?", (payload, block["id"]))
@@ -412,6 +454,9 @@ def list_verify(conn) -> list[dict]:
 def refresh_verify(conn) -> list[dict]:
     media = media_one(conn)
     maps = list_map(conn)
+    # 册面是占用图快照：先清掉本卡旧册面再按当前映射重建，
+    # 已被挤掉的逻辑号不会残留在核读占用图里。事件类投影（映射/半截/读回）保留留痕。
+    conn.execute("DELETE FROM verify_proj WHERE media_id=? AND kind='册面'", (media["id"],))
     for row in maps:
         block = block_at(conn, media["id"], row["phys_no"])
         payload = block["payload"] if block else ""
